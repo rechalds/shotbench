@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shotbench: pick an image model for a product photo job</title>
+<style>
+:root{--bg:#eef0f3;--card:#fff;--ink:#172033;--mute:#5b6578;--line:#cbd1dc;--act:#2447d8;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#141823;--card:#1e2432;--ink:#eef1f7;--mute:#a7b0c2;--line:#394256;--act:#93a8ff;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:980px;margin:auto;padding:24px 16px}
+h1{font-size:2.2rem;margin:0}h2{font-size:1.15rem;margin:32px 0 8px}p{color:var(--mute);max-width:70ch}
+input,textarea,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;max-width:100%}
+textarea{width:100%;box-sizing:border-box}
+button{cursor:pointer;border-color:var(--act);color:var(--act);font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.shot{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:10px;display:grid;gap:8px;align-content:start}
+.shot img{width:100%;aspect-ratio:1;object-fit:contain;background:var(--bg)}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:8px;text-align:left}
+</style>
+</head>
+<body>
+<main>
+<h1>Shotbench</h1>
+<p>Which model should handle a customer’s product photo? Run the same job on several, rate the results blind, then compare cost per usable image.</p>
+
+<h2>The job</h2>
+<textarea id="prompt" rows="3">Turn this into a studio product photo on a clean white background with soft lighting. Keep the product, its label and its colours exactly the same.</textarea>
+<p><label>Source photo <input type="file" id="src" accept="image/*"></label></p>
+<p><label>fal API key (optional) <input type="password" id="key" autocomplete="off"></label><br>
+The key stays in this tab and is sent only to fal.run. Each run spends your fal credit. Without a key, upload outputs you made elsewhere.</p>
+
+<h2>Models and price per image (USD)</h2>
+<p>Starting prices are estimates from December 2026. Check fal and edit them.</p>
+<div id="models"></div>
+<p><button id="run">Run all with fal</button> <button id="blind">Start blind rating</button> <span id="status" role="status"></span></p>
+
+<h2>Contact sheet</h2>
+<div class="grid" id="shots"></div>
+
+<h2>Verdict</h2>
+<p>A result is usable if it scores 4 or 5 and the product is unchanged.</p>
+<div class="wrap" id="table"></div>
+<p id="pick"></p>
+<p><button id="export">Download results as CSV</button> <button id="reset">Clear results</button></p>
+</main>
+<script>
+const MODELS=[
+ {name:'Nano Banana',id:'fal-ai/nano-banana/edit',price:0.0398,field:'image_urls'},
+ {name:'Seedream 4',id:'fal-ai/bytedance/seedream/v4/edit',price:0.03,field:'image_urls'},
+ {name:'FLUX Kontext Pro',id:'fal-ai/flux-pro/kontext',price:0.04,field:'image_url'}
+];
+const $=id=>document.getElementById(id);
+let runs=[],source='',hidden=false,busy=false;
+try{runs=JSON.parse(localStorage.getItem('shotbench'))||[]}catch(e){}
+
+function el(tag,props={},...kids){const n=Object.assign(document.createElement(tag),props);n.append(...kids);return n}
+function save(){try{localStorage.setItem('shotbench',JSON.stringify(runs.map(({img,...r})=>r)))}catch(e){}}
+const readFile=f=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=no;r.readAsDataURL(f)});
+
+$('src').onchange=async e=>{if(e.target.files[0])source=await readFile(e.target.files[0])};
+
+MODELS.forEach((m,i)=>{
+ const price=el('input',{type:'number',step:'0.001',min:'0',value:m.price,size:6});
+ price.oninput=()=>{m.price=+price.value;draw()};
+ const file=el('input',{type:'file',accept:'image/*'});
+ const secs=el('input',{type:'number',min:'0',placeholder:'seconds'});
+ file.onchange=async()=>{if(!file.files[0])return;
+  runs.push({model:i,ok:true,secs:secs.value?+secs.value:null,price:m.price,img:await readFile(file.files[0])});
+  file.value='';save();draw()};
+ $('models').append(el('p',{},el('b',{textContent:m.name+' '}),price,' Add output: ',secs,' ',file));
+});
+
+async function runModel(m,i){
+ const t=Date.now(),body={prompt:$('prompt').value};
+ body[m.field]=m.field==='image_urls'?[source]:source;
+ try{
+  const res=await fetch('https://fal.run/'+m.id,{method:'POST',signal:AbortSignal.timeout(120000),
+   headers:{Authorization:'Key '+$('key').value.trim(),'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!res.ok)throw new Error('HTTP '+res.status);
+  const data=await res.json();
+  if(!data.images?.[0]?.url)throw new Error('No image returned');
+  runs.push({model:i,ok:true,secs:(Date.now()-t)/1000,price:m.price,img:data.images[0].url});
+ }catch(e){runs.push({model:i,ok:false,error:e.message,secs:(Date.now()-t)/1000,price:m.price})}
+ save();draw();
+}
+$('run').onclick=async()=>{
+ if(busy)return;
+ if(!source||!$('key').value.trim()){$('status').textContent='Add a source photo and a fal key first.';return}
+ busy=true;$('run').disabled=true;$('status').textContent='Running…';
+ await Promise.all(MODELS.map(runModel));
+ busy=false;$('run').disabled=false;$('status').textContent='Done.';
+};
+$('blind').onclick=()=>{hidden=true;runs.sort(()=>Math.random()-.5);draw()};
+$('reset').onclick=()=>{runs=[];hidden=false;save();draw()};
+
+function stats(){return MODELS.map((m,i)=>{
+ const all=runs.filter(r=>r.model===i),good=all.filter(r=>r.ok),rated=good.filter(r=>r.score&&r.same);
+ const usable=rated.filter(r=>r.score>=4&&r.same==='yes').length;
+ const spend=rated.reduce((s,r)=>s+r.price,0);
+ const timed=good.filter(r=>r.secs!=null);
+ return {name:m.name,tries:all.length,done:good.length,rated:rated.length,usable,
+  cost:usable?spend/usable:null,secs:timed.length?timed.reduce((s,r)=>s+r.secs,0)/timed.length:null};
+})}
+
+function choice(run,key,label,options){
+ const s=el('select',{},el('option',{value:'',textContent:label}),...options.map(([v,t])=>el('option',{value:v,textContent:t})));
+ s.value=run[key]||'';s.onchange=()=>{run[key]=s.value;save();draw()};return s;
+}
+
+function draw(){
+ const waiting=runs.some(r=>r.ok&&!(r.score&&r.same));
+ if(!waiting)hidden=false;
+ $('shots').replaceChildren(...runs.map((r,n)=>{
+  const card=el('div',{className:'shot'},el('b',{textContent:hidden?'Shot '+(n+1):MODELS[r.model].name}));
+  if(!r.ok)card.append('Failed: '+r.error);
+  else{
+   card.append(r.img?el('img',{src:r.img,alt:'Model output '+(n+1)}):'Image not saved after reload.',
+    choice(r,'score','Quality 1 to 5',[1,2,3,4,5].map(v=>[v,String(v)])),
+    choice(r,'same','Product unchanged?',[['yes','Yes'],['no','No']]));
+  }
+  return card;
+ }));
+ if(!runs.length)$('shots').append('No shots yet. Run the models or add an output above.');
+ if(hidden){$('table').textContent='Rate every shot to reveal the model names.';$('pick').textContent='';return}
+ const s=stats();
+ const row=(cells,tag='td')=>el('tr',{},...cells.map(c=>el(tag,{textContent:c})));
+ $('table').replaceChildren(el('table',{},row(['Model','Succeeded','Usable','Cost per usable','Avg time'],'th'),
+  ...s.map(x=>row([x.name,x.done+'/'+x.tries,x.usable+'/'+x.rated,x.cost==null?'n/a':'$'+x.cost.toFixed(3),x.secs==null?'n/a':x.secs.toFixed(1)+'s']))));
+ const best=s.filter(x=>x.cost!=null).sort((a,b)=>a.cost-b.cost||a.secs-b.secs)[0];
+ $('pick').textContent=best?`Cheapest per usable image so far: ${best.name}, from ${best.rated} rated shot(s).`+(best.rated<5?' That is too few to decide. Test more photos.':''):'No usable result yet.';
+}
+$('export').onclick=()=>{
+ const csv=['model,ok,seconds,price_usd,quality,product_unchanged',...runs.map(r=>[MODELS[r.model].name,r.ok,r.secs??'',r.price,r.score||'',r.same||''].join(','))].join('\n');
+ el('a',{href:URL.createObjectURL(new Blob([csv],{type:'text/csv'})),download:'shotbench.csv'}).click();
+};
+draw();
+</script>
+</body>
+</html>
